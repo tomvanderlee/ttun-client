@@ -27,6 +27,9 @@ from websockets.exceptions import InvalidStatus
 from ttun import __version__
 from ttun.auth import AuthenticationError
 from ttun.auth import Authenticator
+from ttun.close_codes import describe_close
+from ttun.close_codes import POLICY_VIOLATION
+from ttun.close_codes import TunnelClosedError
 from ttun.pubsub import PubSub
 from ttun.types import Config
 from ttun.types import HttpMessage
@@ -118,17 +121,26 @@ class Client:
             f"{self.ws_origin}/tunnel/", additional_headers=additional_headers
         )
 
-        await self.send(
-            {
-                "subdomain": self.subdomains[0] if self.subdomains else None,
-                "subdomains": self.subdomains,
-                "version": self.version,
-            }
-        )
+        try:
+            await self.send(
+                {
+                    "subdomain": self.subdomains[0] if self.subdomains else None,
+                    "subdomains": self.subdomains,
+                    "version": self.version,
+                }
+            )
 
-        self._config = await self.receive()
+            self._config = await self.receive()
+        except ConnectionClosed as e:
+            raise self.closed_error(e) from e
 
         return self.connection
+
+    def closed_error(self, e: ConnectionClosed) -> TunnelClosedError:
+        if e.rcvd is not None and e.rcvd.code == POLICY_VIOLATION:
+            self.auth.forget()
+
+        return TunnelClosedError(describe_close(e))
 
     @property
     def config(self) -> Config:
@@ -291,7 +303,7 @@ class Client:
                 except ValueError:
                     continue
                 except ConnectionClosed as e:
-                    raise e
+                    raise self.closed_error(e) from e
 
         for task in tasks:
             task.cancel()

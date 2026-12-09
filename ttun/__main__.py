@@ -13,6 +13,7 @@ from typing import Tuple
 
 from ttun.auth import AuthenticationError
 from ttun.client import Client
+from ttun.close_codes import TunnelClosedError
 from ttun.inspect_server import Server
 from ttun.settings import SERVER_HOSTNAME
 from ttun.settings import SERVER_USING_SSL
@@ -90,7 +91,7 @@ def main():
 
     try:
         loop.run_until_complete(client.connect())
-    except AuthenticationError as e:
+    except (AuthenticationError, TunnelClosedError) as e:
         print(e, file=sys.stderr)
         sys.exit(1)  # Generic error
     except KeyboardInterrupt:
@@ -115,7 +116,17 @@ def main():
     tasks = {loop.create_task(client.handle_messages()), loop.create_task(server.run())}
 
     try:
-        loop.run_until_complete(asyncio.wait(tasks, return_when=FIRST_EXCEPTION))
+        done, pending = loop.run_until_complete(
+            asyncio.wait(tasks, return_when=FIRST_EXCEPTION)
+        )
+        for task in pending:
+            task.cancel()
+        loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+
+        for task in done:
+            if task.exception() is not None:
+                print(task.exception(), file=sys.stderr)
+        sys.exit(1)
     except (CancelledError, TimeoutError) as e:
         print(e)
         for task in tasks:

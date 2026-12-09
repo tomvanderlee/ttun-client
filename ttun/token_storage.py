@@ -53,6 +53,21 @@ def save_token(
         section["refresh_token"] = refresh_token
     config[server] = section
 
+    write_config(config)
+
+
+def delete_token(server: str) -> None:
+    if not TOKEN_FILE.exists():
+        return
+
+    config = configparser.ConfigParser()
+    config.read(TOKEN_FILE)
+
+    if config.remove_section(server):
+        write_config(config)
+
+
+def write_config(config: configparser.ConfigParser) -> None:
     TOKEN_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(TOKEN_FILE.parent, 0o700)
 

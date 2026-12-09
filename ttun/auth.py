@@ -65,6 +65,10 @@ class Authenticator:
             self.http_origin, token_type, access_token, refresh_token
         )
 
+    def forget(self) -> None:
+        self.token_type = self.token = self.refresh_token = None
+        token_storage.delete_token(self.http_origin)
+
     async def fetch_oauth_config(self) -> dict:
         try:
             async with ClientSession(timeout=ClientTimeout(total=15)) as session:
