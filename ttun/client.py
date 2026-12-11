@@ -99,6 +99,8 @@ class Client:
 
 
     async def connect(self) -> ClientConnection:
+        await self.auth.prepare()
+
         try:
             return await self.open_tunnel()
         except InvalidStatus as e:

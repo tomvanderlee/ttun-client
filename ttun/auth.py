@@ -9,13 +9,19 @@ from enum import Enum
 from typing import Optional
 from typing import Tuple
 from urllib.parse import urlencode
+from urllib.parse import urlparse
 
 from aiohttp import ClientError
+from aiohttp import ClientResponseError
 from aiohttp import ClientSession
 from aiohttp import ClientTimeout
 from aiohttp import web
 
 from ttun import token_storage
+
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+BASE_SCOPES = ["openid", "offline_access"]
+TOKEN_KEYS = {"access_token", "id_token"}
 
 
 class RefreshResult(Enum):
@@ -28,9 +34,21 @@ class AuthenticationError(Exception):
     """A login or token problem; the message is meant to be shown to the user."""
 
 
+class AuthenticationDisabled(Exception):
+    """The server has no authentication configured."""
+
+
 class Authenticator:
     def __init__(self, http_origin: str):
         self.http_origin = http_origin
+
+        self.enabled = True
+        self.issuer: Optional[str] = None
+        self.client_id: Optional[str] = None
+        self.scopes = list(BASE_SCOPES)
+        self.token_key = "access_token"
+        self.authorization_endpoint: Optional[str] = None
+        self.token_endpoint: Optional[str] = None
 
         token = token_storage.load_token(http_origin)
         self.token_type, self.token, self.refresh_token = (
@@ -38,9 +56,93 @@ class Authenticator:
         )
 
     def authorization_header(self) -> Optional[Tuple[str, str]]:
-        if not self.token:
+        if not self.enabled or not self.token:
             return None
         return "Authorization", f"{self.token_type} {self.token}"
+
+    async def prepare(self) -> None:
+        try:
+            await self.load_config()
+            await self.load_discovery()
+        except AuthenticationDisabled:
+            self.enabled = False
+
+    @staticmethod
+    async def fetch(url: str) -> dict:
+        """GET a JSON object. Raises ClientError (ClientResponseError for non-2xx)."""
+        async with ClientSession(
+            timeout=ClientTimeout(total=15), raise_for_status=True
+        ) as session:
+            async with session.get(url) as response:
+                body = await response.json(content_type=None)
+
+        if not isinstance(body, dict):
+            raise ValueError("expected a JSON object")
+        return body
+
+    async def fetch_ttun_configuration(self) -> dict:
+        """Raises AuthenticationDisabled when the server has no auth configured."""
+        try:
+            return await self.fetch(
+                f"{self.http_origin}/.well-known/ttun-configuration"
+            )
+        except ClientResponseError as e:
+            # Auth is off, or this is a server older than ttun 3. In the second
+            # case the version check closes the tunnel with an explanation
+            if e.status == 404:
+                raise AuthenticationDisabled() from e
+            raise AuthenticationError(
+                f"Could not get the login configuration: HTTP {e.status}."
+            ) from e
+        except (ClientError, asyncio.TimeoutError) as e:
+            raise AuthenticationError("Could not reach the server to log in.") from e
+        except ValueError as e:
+            raise AuthenticationError("The server sent an invalid login config.") from e
+
+    async def load_config(self) -> None:
+        config = await self.fetch_ttun_configuration()
+
+        if config.get("enabled") is False:
+            raise AuthenticationDisabled()
+
+        self.issuer = config.get("issuer")
+        self.client_id = config.get("client_id")
+        if not self.issuer or not self.client_id:
+            raise AuthenticationError("The server sent an incomplete login config.")
+
+        self.scopes = [*BASE_SCOPES, *config.get("scopes", [])]
+        self.token_key = config.get("token_type", "access_token")
+        if self.token_key not in TOKEN_KEYS:
+            raise AuthenticationError(
+                f"The server asked for an unsupported token type: {self.token_key}."
+            )
+
+        parsed = urlparse(self.issuer)
+        if parsed.scheme != "https" and parsed.hostname not in LOOPBACK_HOSTS:
+            raise AuthenticationError(f"Refusing a non-HTTPS issuer: {self.issuer}")
+
+    async def fetch_openid_configuration(self) -> dict:
+        try:
+            configuration = await self.fetch(f"{self.issuer.rstrip('/')}/.well-known/openid-configuration")
+        except (ClientError, asyncio.TimeoutError, ValueError) as e:
+            raise AuthenticationError(
+                f"Could not get the OIDC configuration of {self.issuer}: {e}"
+            ) from e
+
+        if "authorization_endpoint" not in configuration or (
+            "token_endpoint" not in configuration
+        ):
+            raise AuthenticationError(
+                f"The OIDC configuration of {self.issuer} is incomplete."
+            )
+
+        return configuration
+
+    async def load_discovery(self) -> None:
+        configuration = await self.fetch_openid_configuration()
+
+        self.authorization_endpoint = configuration["authorization_endpoint"]
+        self.token_endpoint = configuration["token_endpoint"]
 
     async def recover(self) -> None:
         """Get a usable token after the server rejected the current one."""
