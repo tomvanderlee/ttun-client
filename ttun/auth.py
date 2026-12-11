@@ -6,12 +6,14 @@ from asyncio import Future
 from asyncio import get_running_loop
 from base64 import urlsafe_b64encode
 from enum import Enum
+from typing import Any
 from typing import Optional
 from typing import Tuple
 from urllib.parse import urlencode
 from urllib.parse import urlparse
 
 from aiohttp import ClientError
+from aiohttp import ClientResponse
 from aiohttp import ClientResponseError
 from aiohttp import ClientSession
 from aiohttp import ClientTimeout
@@ -34,8 +36,26 @@ class AuthenticationError(Exception):
     """A login or token problem; the message is meant to be shown to the user."""
 
 
+class ProviderUnavailable(AuthenticationError):
+    """The identity provider could not be reached or failed; retrying may help."""
+
+
 class AuthenticationDisabled(Exception):
     """The server has no authentication configured."""
+
+
+class FetchError(ClientResponseError):
+    """A non-2xx answer; `body` is its JSON object, if it had one."""
+
+    def __init__(self, response: ClientResponse, body: Any):
+        super().__init__(
+            response.request_info,
+            response.history,
+            status=response.status,
+            message=response.reason or "",
+            headers=response.headers,
+        )
+        self.body: dict = body if isinstance(body, dict) else {}
 
 
 class Authenticator:
@@ -68,13 +88,20 @@ class Authenticator:
             self.enabled = False
 
     @staticmethod
-    async def fetch(url: str) -> dict:
-        """GET a JSON object. Raises ClientError (ClientResponseError for non-2xx)."""
-        async with ClientSession(
-            timeout=ClientTimeout(total=15), raise_for_status=True
-        ) as session:
-            async with session.get(url) as response:
-                body = await response.json(content_type=None)
+    async def fetch(method: str, url: str, data: Optional[dict] = None) -> dict:
+        """Send a request (with optional form data) and return the JSON object.
+
+        Raises FetchError for a non-2xx answer.
+        """
+        async with ClientSession(timeout=ClientTimeout(total=15)) as session:
+            async with session.request(method, url, data=data) as response:
+                try:
+                    body = await response.json(content_type=None)
+                except ValueError:
+                    body = None
+
+                if not response.ok:
+                    raise FetchError(response, body)
 
         if not isinstance(body, dict):
             raise ValueError("expected a JSON object")
@@ -84,7 +111,7 @@ class Authenticator:
         """Raises AuthenticationDisabled when the server has no auth configured."""
         try:
             return await self.fetch(
-                f"{self.http_origin}/.well-known/ttun-configuration"
+                "GET", f"{self.http_origin}/.well-known/ttun-configuration"
             )
         except ClientResponseError as e:
             # Auth is off, or this is a server older than ttun 3. In the second
@@ -123,7 +150,7 @@ class Authenticator:
 
     async def fetch_openid_configuration(self) -> dict:
         try:
-            configuration = await self.fetch(f"{self.issuer.rstrip('/')}/.well-known/openid-configuration")
+            configuration = await self.fetch("GET", f"{self.issuer.rstrip('/')}/.well-known/openid-configuration")
         except (ClientError, asyncio.TimeoutError, ValueError) as e:
             raise AuthenticationError(
                 f"Could not get the OIDC configuration of {self.issuer}: {e}"
@@ -171,32 +198,7 @@ class Authenticator:
         self.token_type = self.token = self.refresh_token = None
         token_storage.delete_token(self.http_origin)
 
-    async def fetch_oauth_config(self) -> dict:
-        try:
-            async with ClientSession(timeout=ClientTimeout(total=15)) as session:
-                async with session.get(
-                    f"{self.http_origin}/auth/oauth/config/"
-                ) as response:
-                    if response.status == 404:
-                        raise AuthenticationError(
-                            "The server rejected the connection and does not "
-                            "offer login."
-                        )
-                    if response.status != 200:
-                        raise AuthenticationError(
-                            f"Login failed: server returned HTTP {response.status}."
-                        )
-                    config = await response.json()
-            config["client_id"]  # Raises KeyError when missing
-        except (ClientError, asyncio.TimeoutError):
-            raise AuthenticationError("Could not reach the server to log in.")
-        except (ValueError, KeyError, TypeError):
-            raise AuthenticationError("Login failed: unexpected response from server.")
-        return config
-
     async def authenticate(self) -> None:
-        config = await self.fetch_oauth_config()
-
         code_verifier = secrets.token_urlsafe(64)
         code_challenge = (
             urlsafe_b64encode(hashlib.sha256(code_verifier.encode()).digest())
@@ -208,21 +210,21 @@ class Authenticator:
         runner, port, code_future = await self.start_callback_server(state)
 
         try:
-            # redirect_uri must match a redirect_uri registered on the server
-            # for this client_id; the server registers http://127.0.0.1:*/callback
-            # in its OAuth models data migration
+            # The provider must allow this loopback redirect_uri for the client
             redirect_uri = f"http://127.0.0.1:{port}/callback"
-            authorize_url = f"{self.http_origin}/auth/oauth/authorize/?" + urlencode(
+            authorize_url = f"{self.authorization_endpoint}?" + urlencode(
                 {
-                    "client_id": config["client_id"],
+                    "client_id": self.client_id,
                     "redirect_uri": redirect_uri,
                     "response_type": "code",
+                    "scope": " ".join(self.scopes),
                     "state": state,
                     "code_challenge": code_challenge,
                     "code_challenge_method": "S256",
                 }
             )
 
+            print(f"Logging in at {self.issuer}")
             print(f"Opening browser for authentication:\n{authorize_url}")
             try:
                 opened = webbrowser.open(authorize_url)
@@ -240,7 +242,7 @@ class Authenticator:
         finally:
             await runner.cleanup()
 
-        await self.exchange_code(code, redirect_uri, config["client_id"], code_verifier)
+        await self.exchange_code(code, redirect_uri, code_verifier)
 
     async def start_callback_server(
         self, expected_state: str
@@ -289,35 +291,67 @@ class Authenticator:
         else:
             code_future.set_exception(RuntimeError("Callback missing code and error"))
 
-    async def exchange_code(
-        self, code: str, redirect_uri: str, client_id: str, code_verifier: str
-    ) -> None:
-        try:
-            async with ClientSession(timeout=ClientTimeout(total=15)) as session:
-                async with session.post(
-                    f"{self.http_origin}/auth/oauth/token/",
-                    data={
-                        "grant_type": "authorization_code",
-                        "code": code,
-                        "redirect_uri": redirect_uri,
-                        "client_id": client_id,
-                        "code_verifier": code_verifier,
-                    },
-                ) as response:
-                    if response.status != 200:
-                        raise AuthenticationError(
-                            "Login failed: token exchange returned "
-                            f"HTTP {response.status}."
-                        )
-                    token = await response.json()
-            token_type = token["token_type"]
-            access_token = token["access_token"]
-        except (ClientError, asyncio.TimeoutError):
-            raise AuthenticationError("Could not reach the server to log in.")
-        except (ValueError, KeyError, TypeError):
-            raise AuthenticationError("Login failed: unexpected response from server.")
+    async def fetch_token(
+        self,
+        *,
+        code: Optional[str] = None,
+        redirect_uri: Optional[str] = None,
+        code_verifier: Optional[str] = None,
+        refresh_token: Optional[str] = None,
+    ) -> dict:
+        """Ask the token endpoint for tokens, with an authorization code or a
+        refresh token.
 
-        self.store(token_type, access_token, token.get("refresh_token"))
+        Raises ProviderUnavailable when the provider cannot be reached or fails,
+        and AuthenticationError when it refuses the grant or answers nonsense.
+        """
+        if refresh_token:
+            grant = {"grant_type": "refresh_token", "refresh_token": refresh_token}
+        else:
+            grant = {
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": redirect_uri,
+                "code_verifier": code_verifier,
+            }
+
+        try:
+            token = await self.fetch(
+                "POST", self.token_endpoint, data={**grant, "client_id": self.client_id}
+            )
+            token[self.token_key]  # Raises KeyError when the token is missing
+        except FetchError as e:
+            reason = e.body.get("error_description") or e.body.get("error")
+            reason = reason or f"HTTP {e.status}"
+            if e.status >= 500 or e.status == 429:
+                raise ProviderUnavailable(
+                    f"The identity provider is not available: {reason}."
+                ) from e
+            raise AuthenticationError(
+                f"The identity provider refused the request: {reason}."
+            ) from e
+        except (ClientError, asyncio.TimeoutError) as e:
+            raise ProviderUnavailable("Could not reach the identity provider.") from e
+        except (ValueError, KeyError) as e:
+            raise AuthenticationError(
+                "The identity provider sent an unexpected response."
+            ) from e
+
+        return token
+
+    async def exchange_code(
+        self, code: str, redirect_uri: str, code_verifier: str
+    ) -> None:
+        token = await self.fetch_token(
+            code=code, redirect_uri=redirect_uri, code_verifier=code_verifier
+        )
+
+        self.store("Bearer", token[self.token_key], token.get("refresh_token"))
+        if not self.refresh_token:
+            print(
+                "The provider did not issue a refresh token, so you will have "
+                "to log in again when this login expires."
+            )
 
     async def refresh(self) -> RefreshResult:
         """Silently exchange the stored refresh token for new tokens.
@@ -326,40 +360,17 @@ class Authenticator:
         stored on success.
         """
         try:
-            async with ClientSession(timeout=ClientTimeout(total=15)) as session:
-                async with session.get(
-                    f"{self.http_origin}/auth/oauth/config/"
-                ) as response:
-                    if response.status != 200:
-                        return RefreshResult.unavailable if (
-                            response.status == 503
-                        ) else RefreshResult.login_required
-                    config = await response.json()
-
-                async with session.post(
-                    f"{self.http_origin}/auth/oauth/token/",
-                    data={
-                        "grant_type": "refresh_token",
-                        "refresh_token": self.refresh_token,
-                        "client_id": config["client_id"],
-                    },
-                ) as response:
-                    if response.status == 503:
-                        return RefreshResult.unavailable
-                    if response.status != 200:
-                        # 400 invalid_grant and anything unexpected
-                        return RefreshResult.login_required
-                    token = await response.json()
-        except (ClientError, asyncio.TimeoutError):
+            token = await self.fetch_token(refresh_token=self.refresh_token)
+        except ProviderUnavailable:
             return RefreshResult.unavailable
-        except (ValueError, KeyError):
+        except AuthenticationError:
+            # invalid_grant and anything unexpected
             return RefreshResult.login_required
 
-        try:
-            token_type = token["token_type"]
-            access_token = token["access_token"]
-        except (KeyError, TypeError):
-            return RefreshResult.login_required
-
-        self.store(token_type, access_token, token.get("refresh_token"))
+        # Providers that do not rotate refresh tokens omit it
+        self.store(
+            "Bearer",
+            token[self.token_key],
+            token.get("refresh_token") or self.refresh_token,
+        )
         return RefreshResult.refreshed
