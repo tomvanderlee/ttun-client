@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import os
 import secrets
 import time
 import webbrowser
@@ -15,6 +16,7 @@ from typing import Tuple
 from urllib.parse import urlencode
 from urllib.parse import urlparse
 
+from aiohttp import BasicAuth
 from aiohttp import ClientError
 from aiohttp import ClientResponse
 from aiohttp import ClientResponseError
@@ -92,9 +94,19 @@ class Authenticator:
         self.token_key = "access_token"
         self.authorization_endpoint: Optional[str] = None
         self.token_endpoint: Optional[str] = None
+        self.token_auth_methods: list = []
 
-        token = token_storage.load_token(http_origin)
+        # A machine client has its own provider client and needs no user
+        self.machine_id = os.environ.get("TTUN_CLIENT_ID") or None
+        self.machine_secret = os.environ.get("TTUN_CLIENT_SECRET") or None
+
+        # A machine client keeps its token in memory only
+        token = None if self.machine else token_storage.load_token(http_origin)
         self.token, self.refresh_token = token if token else (None, None)
+
+    @property
+    def machine(self) -> bool:
+        return bool(self.machine_id or self.machine_secret)
 
     def authorization_header(self) -> Optional[Tuple[str, str]]:
         if not self.enabled or not self.token:
@@ -102,23 +114,35 @@ class Authenticator:
         return "Authorization", f"Bearer {self.token}"
 
     async def prepare(self) -> None:
+        if self.machine and not (self.machine_id and self.machine_secret):
+            raise AuthenticationError(
+                "Set both TTUN_CLIENT_ID and TTUN_CLIENT_SECRET, or neither."
+            )
+
         try:
             await self.load_config()
             await self.load_discovery()
         except AuthenticationDisabled:
             self.enabled = False
         else:
-            if self.token and self.refresh_token and is_expiring(self.token):
+            if self.machine or (
+                self.token and self.refresh_token and is_expiring(self.token)
+            ):
                 await self.recover()
 
     @staticmethod
-    async def fetch(method: str, url: str, data: Optional[dict] = None) -> dict:
+    async def fetch(
+        method: str,
+        url: str,
+        data: Optional[dict] = None,
+        auth: Optional[BasicAuth] = None,
+    ) -> dict:
         """Send a request (with optional form data) and return the JSON object.
 
         Raises FetchError for a non-2xx answer.
         """
         async with ClientSession(timeout=ClientTimeout(total=15)) as session:
-            async with session.request(method, url, data=data) as response:
+            async with session.request(method, url, data=data, auth=auth) as response:
                 try:
                     body = await response.json(content_type=None)
                 except ValueError:
@@ -194,6 +218,9 @@ class Authenticator:
 
         self.authorization_endpoint = configuration["authorization_endpoint"]
         self.token_endpoint = configuration["token_endpoint"]
+        self.token_auth_methods = configuration.get(
+            "token_endpoint_auth_methods_supported", []
+        )
 
     async def recover(self) -> None:
         """Get a usable token after the server rejected the current one."""
@@ -209,6 +236,13 @@ class Authenticator:
             await self.authenticate()
 
     async def renew(self) -> RefreshResult:
+        if self.machine:
+            # There is no refresh token: ask for a new token, and let the
+            # provider's refusal reach the user instead of opening a browser
+            token = await self.fetch_token(client_credentials=True)
+            self.store(token[self.token_key], None)
+            return RefreshResult.refreshed
+
         with token_storage.lock():
             stored = token_storage.load_token(self.http_origin)
             if (
@@ -228,7 +262,8 @@ class Authenticator:
     def store(self, access_token: str, refresh_token: Optional[str]):
         self.token = access_token
         self.refresh_token = refresh_token
-        token_storage.save_token(self.http_origin, access_token, refresh_token)
+        if not self.machine:
+            token_storage.save_token(self.http_origin, access_token, refresh_token)
 
     async def authenticate(self) -> None:
         code_verifier = secrets.token_urlsafe(64)
@@ -330,27 +365,43 @@ class Authenticator:
         redirect_uri: Optional[str] = None,
         code_verifier: Optional[str] = None,
         refresh_token: Optional[str] = None,
+        client_credentials: bool = False,
     ) -> dict:
-        """Ask the token endpoint for tokens, with an authorization code or a
-        refresh token.
+        """Ask the token endpoint for tokens, with an authorization code, a
+        refresh token or the machine client's credentials.
 
         Raises ProviderUnavailable when the provider cannot be reached or fails,
         and AuthenticationError when it refuses the grant or answers nonsense.
         """
-        if refresh_token:
-            grant = {"grant_type": "refresh_token", "refresh_token": refresh_token}
+        auth = None
+        if client_credentials:
+            # No scopes: openid and offline_access mean nothing for this grant
+            data = {"grant_type": "client_credentials"}
+            methods = self.token_auth_methods
+            if methods and "client_secret_basic" not in methods:
+                data |= {
+                    "client_id": self.machine_id,
+                    "client_secret": self.machine_secret,
+                }
+            else:
+                auth = BasicAuth(self.machine_id, self.machine_secret)
+        elif refresh_token:
+            data = {
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": self.client_id,
+            }
         else:
-            grant = {
+            data = {
                 "grant_type": "authorization_code",
                 "code": code,
                 "redirect_uri": redirect_uri,
                 "code_verifier": code_verifier,
+                "client_id": self.client_id,
             }
 
         try:
-            token = await self.fetch(
-                "POST", self.token_endpoint, data={**grant, "client_id": self.client_id}
-            )
+            token = await self.fetch("POST", self.token_endpoint, data=data, auth=auth)
             token[self.token_key]  # Raises KeyError when the token is missing
         except FetchError as e:
             reason = e.body.get("error_description") or e.body.get("error")

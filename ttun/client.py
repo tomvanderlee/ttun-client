@@ -113,12 +113,16 @@ class Client:
         except InvalidStatus as e:
             raise self.status_error(e) from e
 
-    @staticmethod
-    def status_error(e: InvalidStatus) -> AuthenticationError:
+    def status_error(self, e: InvalidStatus) -> AuthenticationError:
         status = e.response.status_code
 
         if status == 401:
             return AuthenticationError("Authentication was rejected by the server.")
+        if status == 403 and self.auth.machine:
+            return AuthenticationError(
+                f"Access denied: the client ID {self.auth.machine_id} is not "
+                "allowed on this server. Ask the server admin to add it."
+            )
         if status == 403:
             # Refreshing cannot help and the login stays valid, so keep the tokens
             return AuthenticationError(

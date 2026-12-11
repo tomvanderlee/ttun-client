@@ -1,7 +1,5 @@
 import os
-import sys
 from configparser import ConfigParser
-from os import mkdir
 from pathlib import Path
 
 import appdirs
@@ -15,20 +13,12 @@ config["server"] = {
     "hostname": "",
     "using_ssl": "yes",
 }
+# Skips a missing or unreadable file, so a read-only or absent config dir is fine
+config.read(filenames=config_file)
 
-if not config_file.parent.exists():
-    mkdir(config_file.parent)
-else:
-    config.read(filenames=config_file)
-
-with open(config_file, "w") as f:
-    config.write(f)
-
-SERVER_HOSTNAME = os.environ.get('TTUN_SERVER_HOSTNAME', config["server"].get("hostname"))
-SERVER_USING_SSL = os.environ.get('TTUN_SERVER_USING_SSL', config["server"].get("using_ssl", "").lower())  in ["yes", "true", "1"]
-
-try:
-    assert SERVER_HOSTNAME != ""
-except AssertionError:
-    print(f"Please add a valid server hostname in {config_file}")
-    sys.exit(1)  # Generic error
+SERVER_HOSTNAME = os.environ.get(
+    "TTUN_SERVER_HOSTNAME", config["server"].get("hostname")
+)
+SERVER_USING_SSL = os.environ.get(
+    "TTUN_SERVER_USING_SSL", config["server"].get("using_ssl", "")
+).lower() in ["yes", "true", "1"]

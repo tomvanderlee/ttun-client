@@ -15,6 +15,7 @@ from ttun.auth import AuthenticationError
 from ttun.client import Client
 from ttun.close_codes import TunnelClosedError
 from ttun.inspect_server import Server
+from ttun.settings import config_file
 from ttun.settings import SERVER_HOSTNAME
 from ttun.settings import SERVER_USING_SSL
 
@@ -72,6 +73,14 @@ def main():
     )
 
     args = parser.parse_args()
+
+    if not args.server:
+        print(
+            "Please set the server hostname with --server, TTUN_SERVER_HOSTNAME "
+            f"or in {config_file}",
+            file=sys.stderr,
+        )
+        sys.exit(1)  # Generic error
 
     client = Client(
         port=args.port,
