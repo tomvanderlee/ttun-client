@@ -28,7 +28,7 @@ def describe_close(e: ConnectionClosed) -> str:
             "Upgrade the server to the same major version."
         )
     if code == POLICY_VIOLATION:
-        return "Access denied. Your stored login was removed."
+        return "Access denied."
     if code == TRY_AGAIN_LATER:
         return "The server could not verify your access right now. Try again later."
 

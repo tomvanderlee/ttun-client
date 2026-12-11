@@ -28,7 +28,6 @@ from ttun import __version__
 from ttun.auth import AuthenticationError
 from ttun.auth import Authenticator
 from ttun.close_codes import describe_close
-from ttun.close_codes import POLICY_VIOLATION
 from ttun.close_codes import TunnelClosedError
 from ttun.pubsub import PubSub
 from ttun.types import Config
@@ -104,17 +103,29 @@ class Client:
         try:
             return await self.open_tunnel()
         except InvalidStatus as e:
-            if e.response.status_code not in (401, 403):
-                raise AuthenticationError(
-                    f"Server answered HTTP {e.response.status_code}."
-                )
+            if e.response.status_code != 401:
+                raise self.status_error(e) from e
             await self.auth.recover()
 
         # Retried exactly once
         try:
             return await self.open_tunnel()
-        except InvalidStatus:
-            raise AuthenticationError("Authentication was rejected by the server.")
+        except InvalidStatus as e:
+            raise self.status_error(e) from e
+
+    @staticmethod
+    def status_error(e: InvalidStatus) -> AuthenticationError:
+        status = e.response.status_code
+
+        if status == 401:
+            return AuthenticationError("Authentication was rejected by the server.")
+        if status == 403:
+            # Refreshing cannot help and the login stays valid, so keep the tokens
+            return AuthenticationError(
+                "Access denied: your account is not allowed to use this server. "
+                "Ask the server admin to give you access."
+            )
+        return AuthenticationError(f"Server answered HTTP {status}.")
 
     async def open_tunnel(self) -> ClientConnection:
         header = self.auth.authorization_header()
@@ -138,10 +149,8 @@ class Client:
 
         return self.connection
 
-    def closed_error(self, e: ConnectionClosed) -> TunnelClosedError:
-        if e.rcvd is not None and e.rcvd.code == POLICY_VIOLATION:
-            self.auth.forget()
-
+    @staticmethod
+    def closed_error(e: ConnectionClosed) -> TunnelClosedError:
         return TunnelClosedError(describe_close(e))
 
     @property

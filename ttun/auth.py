@@ -94,14 +94,12 @@ class Authenticator:
         self.token_endpoint: Optional[str] = None
 
         token = token_storage.load_token(http_origin)
-        self.token_type, self.token, self.refresh_token = (
-            token if token else (None, None, None)
-        )
+        self.token, self.refresh_token = token if token else (None, None)
 
     def authorization_header(self) -> Optional[Tuple[str, str]]:
         if not self.enabled or not self.token:
             return None
-        return "Authorization", f"{self.token_type} {self.token}"
+        return "Authorization", f"Bearer {self.token}"
 
     async def prepare(self) -> None:
         try:
@@ -212,17 +210,10 @@ class Authenticator:
         if result is RefreshResult.login_required:
             await self.authenticate()
 
-    def store(self, token_type: str, access_token: str, refresh_token: Optional[str]):
-        self.token_type = token_type
+    def store(self, access_token: str, refresh_token: Optional[str]):
         self.token = access_token
         self.refresh_token = refresh_token
-        token_storage.save_token(
-            self.http_origin, token_type, access_token, refresh_token
-        )
-
-    def forget(self) -> None:
-        self.token_type = self.token = self.refresh_token = None
-        token_storage.delete_token(self.http_origin)
+        token_storage.save_token(self.http_origin, access_token, refresh_token)
 
     async def authenticate(self) -> None:
         code_verifier = secrets.token_urlsafe(64)
@@ -372,7 +363,7 @@ class Authenticator:
             code=code, redirect_uri=redirect_uri, code_verifier=code_verifier
         )
 
-        self.store("Bearer", token[self.token_key], token.get("refresh_token"))
+        self.store(token[self.token_key], token.get("refresh_token"))
         if not self.refresh_token:
             print(
                 "The provider did not issue a refresh token, so you will have "
@@ -395,8 +386,6 @@ class Authenticator:
 
         # Providers that do not rotate refresh tokens omit it
         self.store(
-            "Bearer",
-            token[self.token_key],
-            token.get("refresh_token") or self.refresh_token,
+            token[self.token_key], token.get("refresh_token") or self.refresh_token
         )
         return RefreshResult.refreshed

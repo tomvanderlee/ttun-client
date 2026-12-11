@@ -13,7 +13,6 @@ TOKEN_FILE = (
 
 
 class StoredToken(NamedTuple):
-    token_type: str
     access_token: str
     refresh_token: Optional[str] = None
 
@@ -28,19 +27,21 @@ def load_token(server: str) -> Optional[StoredToken]:
     if server not in config:
         return None
 
-    token_type = config[server].get("token_type")
+    # Tokens issued by a v2 server carry a token_type
+    if config[server].get("token_type"):
+        return None
+
     access_token = config[server].get("access_token")
     refresh_token = config[server].get("refresh_token") or None
 
-    if not token_type or not access_token:
+    if not access_token:
         return None
 
-    return StoredToken(token_type, access_token, refresh_token)
+    return StoredToken(access_token, refresh_token)
 
 
 def save_token(
     server: str,
-    token_type: str,
     access_token: str,
     refresh_token: Optional[str] = None,
 ) -> None:
@@ -48,23 +49,12 @@ def save_token(
     if TOKEN_FILE.exists():
         config.read(TOKEN_FILE)
 
-    section = {"token_type": token_type, "access_token": access_token}
+    section = {"access_token": access_token}
     if refresh_token:
         section["refresh_token"] = refresh_token
     config[server] = section
 
     write_config(config)
-
-
-def delete_token(server: str) -> None:
-    if not TOKEN_FILE.exists():
-        return
-
-    config = configparser.ConfigParser()
-    config.read(TOKEN_FILE)
-
-    if config.remove_section(server):
-        write_config(config)
 
 
 def write_config(config: configparser.ConfigParser) -> None:
