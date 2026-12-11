@@ -1,9 +1,12 @@
 import asyncio
 import hashlib
+import json
 import secrets
+import time
 import webbrowser
 from asyncio import Future
 from asyncio import get_running_loop
+from base64 import urlsafe_b64decode
 from base64 import urlsafe_b64encode
 from enum import Enum
 from typing import Any
@@ -21,6 +24,8 @@ from aiohttp import web
 
 from ttun import token_storage
 
+# Refresh slightly early so the token does not expire during the handshake
+EXPIRY_SKEW = 60
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 BASE_SCOPES = ["openid", "offline_access"]
 TOKEN_KEYS = {"access_token", "id_token"}
@@ -58,6 +63,24 @@ class FetchError(ClientResponseError):
         self.body: dict = body if isinstance(body, dict) else {}
 
 
+def token_expiry(token: str) -> Optional[float]:
+    """The exp claim of a JWT, or None for an opaque token."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+
+    try:
+        payload = parts[1] + "=" * (-len(parts[1]) % 4)
+        return float(json.loads(urlsafe_b64decode(payload))["exp"])
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def is_expiring(token: str) -> bool:
+    expiry = token_expiry(token)
+    return expiry is not None and expiry - time.time() < EXPIRY_SKEW
+
+
 class Authenticator:
     def __init__(self, http_origin: str):
         self.http_origin = http_origin
@@ -86,6 +109,9 @@ class Authenticator:
             await self.load_discovery()
         except AuthenticationDisabled:
             self.enabled = False
+        else:
+            if self.token and self.refresh_token and is_expiring(self.token):
+                await self.recover()
 
     @staticmethod
     async def fetch(method: str, url: str, data: Optional[dict] = None) -> dict:
@@ -178,9 +204,9 @@ class Authenticator:
             result = await self.refresh()
 
         if result is RefreshResult.unavailable:
-            raise AuthenticationError(
-                "The server could not verify your access right now. "
-                "Try again later."
+            raise ProviderUnavailable(
+                "Could not renew your login: the identity provider is not "
+                "available right now. Try again later."
             )
 
         if result is RefreshResult.login_required:
