@@ -1,15 +1,25 @@
 import configparser
 import os
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 from typing import NamedTuple
 from typing import Optional
 
 import appdirs
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    import msvcrt
+
+    fcntl = None
+
 TOKEN_FILE = (
     Path(appdirs.user_config_dir("ttun-client", "ttun", roaming=True))
     / "authentication.ini"
 )
+LOCK_FILE = TOKEN_FILE.with_suffix(".lock")
 
 
 class StoredToken(NamedTuple):
@@ -71,3 +81,29 @@ def write_config(config: configparser.ConfigParser) -> None:
     finally:
         if fd != -1:
             os.close(fd)
+
+
+@contextmanager
+def lock() -> Iterator[None]:
+    """Serialize token refreshes across ttun processes.
+
+    Refresh tokens rotate, so a second process refreshing with the old token
+    would be refused.
+    """
+    LOCK_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if fcntl is None:
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+
+        try:
+            yield
+        finally:
+            if fcntl is None:
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)

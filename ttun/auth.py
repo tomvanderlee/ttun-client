@@ -197,9 +197,7 @@ class Authenticator:
 
     async def recover(self) -> None:
         """Get a usable token after the server rejected the current one."""
-        result = RefreshResult.login_required
-        if self.refresh_token:
-            result = await self.refresh()
+        result = await self.renew()
 
         if result is RefreshResult.unavailable:
             raise ProviderUnavailable(
@@ -209,6 +207,23 @@ class Authenticator:
 
         if result is RefreshResult.login_required:
             await self.authenticate()
+
+    async def renew(self) -> RefreshResult:
+        with token_storage.lock():
+            stored = token_storage.load_token(self.http_origin)
+            if (
+                stored
+                and stored.access_token != self.token
+                and not is_expiring(stored.access_token)
+            ):
+                # Another ttun process already refreshed
+                self.token, self.refresh_token = stored
+                return RefreshResult.refreshed
+
+            if not self.refresh_token:
+                return RefreshResult.login_required
+
+            return await self.refresh()
 
     def store(self, access_token: str, refresh_token: Optional[str]):
         self.token = access_token
