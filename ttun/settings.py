@@ -1,3 +1,4 @@
+import os
 import sys
 from configparser import ConfigParser
 from os import mkdir
@@ -23,11 +24,11 @@ else:
 with open(config_file, "w") as f:
     config.write(f)
 
-SERVER_HOSTNAME = config["server"].get("hostname")
-SERVER_USING_SSL = config["server"].get("using_ssl").lower() in ["yes", "true"]
+SERVER_HOSTNAME = os.environ.get('TTUN_SERVER_HOSTNAME', config["server"].get("hostname"))
+SERVER_USING_SSL = os.environ.get('TTUN_SERVER_USING_SSL', config["server"].get("using_ssl", "").lower())  in ["yes", "true", "1"]
 
 try:
     assert SERVER_HOSTNAME != ""
 except AssertionError:
     print(f"Please add a valid server hostname in {config_file}")
-    sys.exit(1)
+    sys.exit(1)  # Generic error

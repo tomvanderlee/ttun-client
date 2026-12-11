@@ -2,13 +2,16 @@ import asyncio
 import logging
 import os
 import re
+import sys
 from argparse import ArgumentDefaultsHelpFormatter
 from argparse import ArgumentParser
+from argparse import BooleanOptionalAction
 from asyncio import FIRST_EXCEPTION
 from asyncio.exceptions import CancelledError
 from asyncio.exceptions import TimeoutError
 from typing import Tuple
 
+from ttun.auth import AuthenticationError
 from ttun.client import Client
 from ttun.inspect_server import Server
 from ttun.settings import SERVER_HOSTNAME
@@ -21,7 +24,7 @@ logging.getLogger("websockets").setLevel(os.environ.get("LOGGING_LEVEL", "NOTSET
 inspect_queue = asyncio.Queue()
 
 
-header_regex = re.compile("(?P<header>\w+)")
+header_regex = re.compile(r"(?P<header>\w+)")
 
 
 def header(v) -> Tuple[str, str]:
@@ -34,9 +37,11 @@ def main():
     parser.add_argument("port", help="The local port to expose")
     parser.add_argument(
         "--server",
-        default=f'{"wss" if SERVER_USING_SSL else "ws"}://{SERVER_HOSTNAME}',
+        # default=f'{"wss" if SERVER_USING_SSL else "ws"}://{SERVER_HOSTNAME}',
+        default=os.environ.get('TTUN_SERVER', SERVER_HOSTNAME),
         help="The hostname of the ttun server",
     )
+    parser.add_argument('--server-using-ssl', default=SERVER_USING_SSL, action=BooleanOptionalAction)
     parser.add_argument(
         "-s",
         "--subdomain",
@@ -53,7 +58,7 @@ def main():
     parser.add_argument(
         "--https",
         help="Use this if the proxied server uses https",
-        action="store_true",
+        action=BooleanOptionalAction,
         default=False,
     )
 
@@ -71,6 +76,7 @@ def main():
         port=args.port,
         subdomains=args.subdomain,
         server=args.server,
+        using_ssl=args.server_using_ssl,
         to=args.to,
         https=args.https,
         headers=args.header,
@@ -82,7 +88,13 @@ def main():
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
 
-    loop.run_until_complete(client.connect())
+    try:
+        loop.run_until_complete(client.connect())
+    except AuthenticationError as e:
+        print(e, file=sys.stderr)
+        sys.exit(1)  # Generic error
+    except KeyboardInterrupt:
+        sys.exit(130)  # 128 + SIGINT (2)
 
     def print_info(server: Server):
         print("Tunnel created:")

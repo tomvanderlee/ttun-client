@@ -2,7 +2,6 @@ import asyncio
 import json
 import logging
 import os
-import sys
 from asyncio import get_running_loop
 from base64 import b64decode
 from base64 import b64encode
@@ -23,8 +22,11 @@ from aiohttp import ClientSession
 from aiohttp import DummyCookieJar
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import InvalidStatus
 
 from ttun import __version__
+from ttun.auth import AuthenticationError
+from ttun.auth import Authenticator
 from ttun.pubsub import PubSub
 from ttun.types import Config
 from ttun.types import HttpMessage
@@ -46,13 +48,15 @@ class Client:
         self,
         port: int,
         server: str,
+        using_ssl: bool = True,
         subdomains: List[str] = None,
         to: str = "127.0.0.1",
         https: bool = False,
         headers: List[Tuple[str, str]] = None,
     ):
         self.version = __version__
-        self.server = server
+        self.http_origin = f'{"https://" if using_ssl else "http://"}{server}'
+        self.ws_origin= f'{"wss://" if using_ssl else "ws://"}{server}'
         self.subdomains = subdomains
 
         self._config: dict = None
@@ -63,6 +67,8 @@ class Client:
 
         self.headers = [] if headers is None else headers
 
+        self.auth = Authenticator(self.http_origin)
+
         self.websocket_connections = {}
 
     async def send(self, data: dict):
@@ -71,6 +77,7 @@ class Client:
     async def receive(self) -> dict:
         data = json.loads(await self.connection.recv())
         return data
+
 
     @staticmethod
     def loop(sleep: int = None):
@@ -87,8 +94,29 @@ class Client:
 
         return wrapper
 
+
     async def connect(self) -> ClientConnection:
-        self.connection = await websockets.connect(f"{self.server}/tunnel/")
+        try:
+            return await self.open_tunnel()
+        except InvalidStatus as e:
+            if e.response.status_code not in (401, 403):
+                raise AuthenticationError(
+                    f"Server answered HTTP {e.response.status_code}."
+                )
+            await self.auth.recover()
+
+        # Retried exactly once
+        try:
+            return await self.open_tunnel()
+        except InvalidStatus:
+            raise AuthenticationError("Authentication was rejected by the server.")
+
+    async def open_tunnel(self) -> ClientConnection:
+        header = self.auth.authorization_header()
+        additional_headers = [header] if header else []
+        self.connection = await websockets.connect(
+            f"{self.ws_origin}/tunnel/", additional_headers=additional_headers
+        )
 
         await self.send(
             {
