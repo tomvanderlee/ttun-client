@@ -7,7 +7,7 @@ name = "ttun"
 dynamic = ["version"]
 authors = [{name = "Tom van der Lee"}]
 description = "Expose a local port via your selfhosted TTUN Server"
-readme = "README.rst"
+readme = "README.md"
 license = {text = "BSD-3-Clause"}
 requires-python = ">=3.10"
 dependencies = [

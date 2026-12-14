@@ -22,3 +22,13 @@ SERVER_HOSTNAME = os.environ.get(
 SERVER_USING_SSL = os.environ.get(
     "TTUN_SERVER_USING_SSL", config["server"].get("using_ssl", "")
 ).lower() in ["yes", "true", "1"]
+
+
+def save_server(hostname: str, using_ssl: bool) -> None:
+    """Write the server to config.ini, keeping its other settings."""
+    config["server"]["hostname"] = hostname
+    config["server"]["using_ssl"] = "yes" if using_ssl else "no"
+
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(config_file, "w") as f:
+        config.write(f)

@@ -16,6 +16,7 @@ from ttun.client import Client
 from ttun.close_codes import TunnelClosedError
 from ttun.inspect_server import Server
 from ttun.settings import config_file
+from ttun.settings import save_server
 from ttun.settings import SERVER_HOSTNAME
 from ttun.settings import SERVER_USING_SSL
 
@@ -32,6 +33,34 @@ header_regex = re.compile(r"(?P<header>\w+)")
 def header(v) -> Tuple[str, str]:
     name, *value = v.split(":")
     return name.strip(), ":".join(value).strip()
+
+
+def ask_server(default_ssl: bool) -> Tuple[str, bool]:
+    """Ask for the ttun server and save it, so later runs do not ask again."""
+    print(f"No ttun server is set yet. It will be saved in {config_file}.")
+
+    while True:
+        answer = input("TTUN server hostname: ").strip()
+        scheme, separator, rest = answer.partition("://")
+        hostname = (rest if separator else answer).split("/")[0]
+        if hostname:
+            break
+
+    if scheme in ("http", "https") and separator:
+        using_ssl = scheme == "https"
+    else:
+        reply = input(f"Use SSL? [{'Y/n' if default_ssl else 'y/N'}] ").strip().lower()
+        using_ssl = reply in ("y", "yes") if reply else default_ssl
+
+    try:
+        save_server(hostname, using_ssl)
+    except OSError as e:
+        print(
+            f"Could not save to {config_file}: {e}. Using it for this run only.",
+            file=sys.stderr,
+        )
+
+    return hostname, using_ssl
 
 
 def main():
@@ -75,12 +104,22 @@ def main():
     args = parser.parse_args()
 
     if not args.server:
-        print(
-            "Please set the server hostname with --server, TTUN_SERVER_HOSTNAME "
-            f"or in {config_file}",
-            file=sys.stderr,
-        )
-        sys.exit(1)  # Generic error
+        if not sys.stdin.isatty():
+            print(
+                "Please set the server hostname with --server, TTUN_SERVER_HOSTNAME "
+                f"or in {config_file}",
+                file=sys.stderr,
+            )
+            sys.exit(1)  # Generic error
+
+        try:
+            args.server, args.server_using_ssl = ask_server(args.server_using_ssl)
+        except EOFError:
+            print()
+            sys.exit(1)  # Generic error
+        except KeyboardInterrupt:
+            print()
+            sys.exit(130)  # 128 + SIGINT (2)
 
     client = Client(
         port=args.port,
