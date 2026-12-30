@@ -6,6 +6,7 @@ from asyncio import get_running_loop
 from base64 import b64decode
 from base64 import b64encode
 from datetime import datetime
+from ipaddress import IPv6Address
 from time import perf_counter
 from typing import Awaitable
 from typing import Callable
@@ -45,6 +46,15 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.environ.get("LOGGING_LEVEL", "NOTSET"))
 
 
+def url_host(host: str) -> str:
+    """The host as it is written in a URL, where IPv6 addresses need brackets."""
+    try:
+        IPv6Address(host)
+    except ValueError:
+        return host
+    return f"[{host}]"
+
+
 class Client:
     def __init__(
         self,
@@ -64,8 +74,9 @@ class Client:
         self._config: dict = None
         self.connection: ClientConnection = None
 
-        self.proxy_origin = f'{"https" if https else "http"}://{to}:{port}'
-        self.ws_proxy_origin = f'{"wss" if https else "ws"}://{to}:{port}'
+        host = url_host(to)
+        self.proxy_origin = f'{"https" if https else "http"}://{host}:{port}'
+        self.ws_proxy_origin = f'{"wss" if https else "ws"}://{host}:{port}'
 
         self.headers = [] if headers is None else headers
 
