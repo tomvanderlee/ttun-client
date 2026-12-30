@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.0.1 (unreleased)
+
+- `--to` accepts IPv6 addresses without brackets, for example `--to ::1`.
+
 ## 3.0.0 (unreleased)
 
 ### Added
